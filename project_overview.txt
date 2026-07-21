@@ -1,0 +1,243 @@
+================================================================================
+ANTIGRAVITY MEDICAL AI: THE DEFINITIVE PROJECT DOSSIER & ML ENGINEER INTERVIEW GUIDE
+================================================================================
+
+This document is the ultimate, exhaustive guide to the Antigravity Medical AI Knowledge Assistant. It is designed to provide you with everything you could possibly need to understand the codebase, the underlying machine learning theory, the system design, and how to defend this project in a rigorous Machine Learning or AI Engineering job interview.
+
+--------------------------------------------------------------------------------
+PART 1: EXECUTIVE SUMMARY & CORE VALUE PROPOSITION
+--------------------------------------------------------------------------------
+The Antigravity Medical AI is a robust, decoupled, full-stack AI application designed to assist medical students, clinicians, and educators. Unlike generic chatbots, this system is heavily grounded in Retrieval-Augmented Generation (RAG) to ensure that its answers, flashcards, quizzes, and clinical summaries are strictly based on validated medical literature (uploaded PDFs/TXTs).
+
+Core Modules:
+1. Document RAG Chat: Conversational interface with semantic search over textbooks.
+2. Clinical Explainer: Structured generation of disease, drug, and symptom profiles.
+3. Study Suite: Automated generation of active-recall flashcards and USMLE-style quizzes.
+4. SOAP Summarizer: Structuring raw, messy voice transcripts into formal SOAP notes.
+
+
+--------------------------------------------------------------------------------
+PART 2: SYSTEM ARCHITECTURE & INFRASTRUCTURE
+--------------------------------------------------------------------------------
+The project uses a decoupled, microservice-like architecture running concurrently.
+
+2.1 The Orchestrator (`run.py`)
+Instead of forcing the user to run multiple terminal windows, `run.py` acts as a process manager. It uses Python's `subprocess.Popen` to launch both the backend and frontend. It handles stdout/stderr streaming via non-blocking I/O so logs from both services appear in one terminal. It also intercepts keyboard interrupts (`Ctrl+C`) to cleanly terminate child processes using OS-specific signals (e.g., `taskkill` on Windows, `SIGTERM` on Unix) to prevent zombie processes and locked database files.
+
+2.2 The Backend (FastAPI - Port 8000)
+FastAPI was chosen over Flask or Django because of its native support for asynchronous programming (`asyncio`) and its tight integration with Pydantic for data validation. 
+- Validation: Every incoming request (like a chat message or a quiz generation request) is validated by Pydantic models in `models.py`. If a client sends an invalid payload, FastAPI automatically rejects it with a 422 Unprocessable Entity error, protecting the LLM logic from crashing.
+- Serving: It runs on ASGI via `uvicorn`, making it highly concurrent and capable of handling multiple requests without blocking the event loop.
+- Dependency Injection: FastAPI’s dependency injection system allows for clean routing and testing.
+
+2.3 The Frontend (Streamlit - Port 8501)
+Streamlit is a reactive UI framework. Every time a user clicks a button, the script reruns from top to bottom.
+- State Management: To prevent data loss during these reruns, `st.session_state` is heavily utilized. It stores chat histories, active session UUIDs, LLM configurations, and the state of flashcards (e.g., whether a card is currently flipped).
+- Browser APIs: We bypassed Streamlit's native limitations by injecting custom HTML/JavaScript to access the browser's `webkitSpeechRecognition` API. This allows client-side voice-to-text transcription without requiring an expensive backend transcription model like Whisper.
+
+
+--------------------------------------------------------------------------------
+PART 3: DIRECTORY STRUCTURE AND FILE BREAKDOWN
+--------------------------------------------------------------------------------
+Understanding the project structure is critical for maintaining scalable code:
+- `run.py`: The entry point that spins up the dual-server architecture.
+- `verify_rag.py`: A testing script to ensure the RAG pipeline operates without errors (encoding checks, DB writes).
+- `frontend/app.py`: The entire Streamlit UI, containing the CSS injection, JS audio integration, and HTTP request wrappers.
+- `backend/app/main.py`: The FastAPI application instance, CORS configuration, and REST endpoints.
+- `backend/app/models.py`: Pydantic data models enforcing strict typing for requests and responses.
+- `backend/app/config.py`: Environment variable loading and constant definitions (paths to ChromaDB).
+- `backend/app/rag_engine.py`: The LangChain abstraction layer handling chunking, embedding, and ChromaDB similarity search.
+- `backend/app/services.py`: The AI routing layer (Strategy pattern) and prompt engineering logic for Gemini, Groq, OpenAI, and Ollama.
+
+
+--------------------------------------------------------------------------------
+PART 4: THE RAG PIPELINE - INGESTION & STORAGE (`rag_engine.py`)
+--------------------------------------------------------------------------------
+Retrieval-Augmented Generation (RAG) solves the LLM "hallucination" problem by giving the AI an open-book test instead of a closed-book memory test.
+
+4.1 Document Parsing
+Documents are parsed using `pypdf`. While effective for raw text, it strips out complex layouts. For medical documents, tables are often critical. A future improvement would be implementing Unstructured.io or a Vision-Language Model (VLM) to parse tables and charts.
+
+4.2 Text Chunking (`RecursiveCharacterTextSplitter`)
+LLMs have finite Context Windows (the amount of text they can read at once). If you upload a 2000-page textbook, you cannot feed it into the prompt.
+- Chunk Size (1000 chars): We split the text into pieces of roughly 1000 characters.
+- Chunk Overlap (200 chars): If we split text rigidly, we might cut a sentence in half, destroying the semantic meaning. An overlap of 200 characters ensures that the end of Chunk A is identical to the beginning of Chunk B, preserving context across boundaries.
+
+4.3 Embedding Model (`sentence-transformers/all-MiniLM-L6-v2`)
+An embedding model converts a chunk of text into a high-dimensional vector (a list of floating-point numbers). 
+- We use a local HuggingFace model via `langchain_huggingface`. 
+- Why local? Medical data is governed by HIPAA. Sending raw textbooks to OpenAI's embedding API is a privacy violation and incredibly expensive for large corpuses.
+- MiniLM-L6-v2 is a 6-layer transformer that maps text to a 384-dimensional dense vector space. It uses mean pooling to average the token embeddings into a single sentence embedding.
+
+4.4 Vector Database (ChromaDB)
+ChromaDB is an open-source vector database. It stores the 384-dimensional vectors alongside the original text and metadata (filename, page number). 
+- Indexing Algorithm: Under the hood, Chroma uses HNSW (Hierarchical Navigable Small World) graphs to perform Approximate Nearest Neighbor (ANN) search. This allows it to search millions of vectors in milliseconds, vastly outperforming linear exact-search algorithms like KNN.
+
+
+--------------------------------------------------------------------------------
+PART 5: THE RAG PIPELINE - RETRIEVAL & CONTEXT INJECTION
+--------------------------------------------------------------------------------
+When a user asks: "What are the symptoms of Type 2 Diabetes?":
+
+5.1 Query Embedding
+The exact same MiniLM-L6-v2 model embeds the user's question into a 384-dimensional vector.
+
+5.2 Vector Search (Cosine Similarity)
+ChromaDB compares the query vector against all document vectors using Cosine Similarity.
+- Mathematical Formula: Cos(θ) = (A • B) / (||A|| * ||B||)
+- It measures the angle between two vectors. A score close to 1 means the vectors point in the same direction (high semantic similarity, meaning the chunk answers the query).
+
+5.3 Metadata Filtering
+To reduce hallucinations, the UI allows users to select specific textbooks. This is passed to ChromaDB as a metadata filter (`{"source": "book_name.pdf"}`). The DB pre-filters the search space before running the vector math, increasing accuracy and speed.
+
+
+--------------------------------------------------------------------------------
+PART 6: LLM ORCHESTRATION & PROMPT ENGINEERING (`services.py`)
+--------------------------------------------------------------------------------
+The `LLMClient` acts as a unified Router/Strategy pattern.
+
+6.1 Multi-Provider Support
+The app supports 4 different APIs:
+- Gemini (`gemini-2.5-flash`): Utilizes Google's latest genai SDK. Great for massive context windows.
+- OpenAI (`gpt-4o-mini`): The industry standard, highly reliable for structured JSON.
+- Groq (`llama-3.1-8b-instant`): Runs open-source models on specialized LPU hardware for blazing-fast inference.
+- Ollama (`qwen2.5:1.5b`): Runs models entirely locally on the user's machine for 100% privacy.
+
+6.2 Prompt Engineering
+We use strict System Instructions to define the AI's persona. For the Clinical Explainer, it acts as a "clinical medical educator". For Quizzes, it acts as a "medical licensing exam board writer".
+
+6.3 Structured JSON Parsing
+Extracting structured data (like flashcard objects) from an LLM is notoriously difficult because LLMs are designed to generate natural language.
+- We prompt the LLM to output ONLY JSON.
+- We use a custom parser (`parse_json_from_text`) with Regex: `re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)`
+- This strips away conversational filler and extracts the raw JSON array.
+
+
+================================================================================
+PART 7: THE ULTIMATE ML/AI ENGINEER INTERVIEW BANK (30 QUESTIONS)
+================================================================================
+Study these questions thoroughly. They cover the exact concepts used in this project and are extremely common in senior ML/AI interviews.
+
+--------------------------------------------------
+SECTION A: RAG & VECTOR DATABASES
+--------------------------------------------------
+
+Q1: What is RAG, and why is it better than just fine-tuning an LLM?
+A: RAG dynamically fetches relevant info from a database and injects it into the prompt. Fine-tuning bakes knowledge into weights. RAG is better because it prevents hallucinations by forcing citations, allows instant knowledge updates without retraining, and supports access control via metadata filtering.
+
+Q2: Why did you use Cosine Similarity instead of Euclidean Distance (L2)?
+A: Cosine similarity measures the angle between vectors, ignoring their magnitude. In NLP, magnitude often correlates with text length. We care about semantic direction, not length.
+
+Q3: What is the HNSW algorithm used by ChromaDB?
+A: HNSW (Hierarchical Navigable Small World) is an Approximate Nearest Neighbor (ANN) algorithm. It builds a multi-layered graph, starting sparse at the top for fast navigation and getting dense at the bottom. It provides O(log N) search time.
+
+Q4: Dense Retrieval vs Sparse Retrieval. What's the difference?
+A: Dense (Embeddings) excels at semantic matching ("heart attack" = "myocardial infarction"). Sparse (BM25/TF-IDF) excels at exact keyword matching. To fix this, I would implement Hybrid Search and merge results using Reciprocal Rank Fusion (RRF).
+
+Q5: What is Reciprocal Rank Fusion (RRF)?
+A: It's an algorithm that merges ranked results from multiple search systems (like Dense and Sparse search) without needing calibration. The formula assigns a score based on the rank position: Score = 1 / (k + Rank).
+
+Q6: How do you handle document updates in the vector database?
+A: I use LangChain’s unique document IDs mapped to the source filename. When a user deletes a book in the UI, I pass a metadata filter to ChromaDB `delete(where={"source": filename})` to instantly wipe its vectors.
+
+--------------------------------------------------
+SECTION B: EMBEDDINGS & NLP ARCHITECTURE
+--------------------------------------------------
+
+Q7: Explain the architecture of `all-MiniLM-L6-v2`.
+A: It's a 6-layer Transformer encoder derived from BERT via Knowledge Distillation. It outputs token embeddings, which are averaged via Mean Pooling into a 384-dimensional sentence vector.
+
+Q8: What is Knowledge Distillation?
+A: A technique where a massive "teacher" model (like BERT-base) generates soft labels (probability distributions) for a dataset. A smaller "student" model (MiniLM) is trained to mimic the teacher's output distribution, preserving ~99% of the accuracy while being 5x faster.
+
+Q9: How do Transformers handle Out-Of-Vocabulary (OOV) words?
+A: Via Subword Tokenization (e.g., WordPiece). Rare medical terms are broken down into sub-components (e.g., "ganglioneuralgia" -> "ganglio" + "neuralgia").
+
+Q10: What is the Curse of Dimensionality in Vector Databases?
+A: As vector dimensions increase (e.g., 1536 dims for OpenAI), the distance between any two random points becomes almost uniform, making similarity search less effective and exponentially slower.
+
+Q11: Why run embeddings locally on CPU?
+A: Privacy (HIPAA compliance), zero API cost, and high throughput without network latency. MiniLM is lightweight enough for CPU inference.
+
+--------------------------------------------------
+SECTION C: LLM ENGINEERING & PROMPT DESIGN
+--------------------------------------------------
+
+Q12: How do you force the LLM to output valid JSON?
+A: 1) System Prompting ("Output ONLY JSON"). 2) Few-Shot prompting with schema examples. 3) Defensive regex parsing to strip conversational filler.
+
+Q13: What is the difference between Temperature = 0.0 and 1.0?
+A: Temperature scales logits before the Softmax function. 0.0 is greedy (always picks the highest probability word, highly deterministic). 1.0 flattens probabilities, increasing creativity. For medical apps, we use 0.3 for high factual accuracy.
+
+Q14: What is Top-P (Nucleus Sampling)?
+A: Instead of picking from all vocabulary words, the model only samples from the smallest set of words whose cumulative probability exceeds P (e.g., 0.9). It truncates the long tail of unlikely words.
+
+Q15: How do you evaluate the quality of your RAG system?
+A: Using the RAGAS framework. It measures Context Precision (did we get the right chunks?), Context Recall (did we get all necessary info?), and Answer Faithfulness (did the LLM hallucinate?).
+
+Q16: Explain "Lost in the Middle" syndrome in LLMs.
+A: Research shows LLMs heavily weigh text at the very beginning and very end of their context window, but ignore facts buried in the middle. To fix this, I rank the retrieved RAG chunks and place the most relevant ones at the edges of the context block.
+
+Q17: What is Zero-Shot vs Few-Shot prompting?
+A: Zero-shot asks the model to perform a task with no examples. Few-shot provides a few input-output examples in the prompt to align the model's format and tone.
+
+Q18: How do you prevent Prompt Injection attacks?
+A: 1) System Prompts firmly defining boundaries. 2) Sandboxing user input in delimiters (e.g., `"""[USER INPUT]"""`). 3) Using an LLM-based firewall to pre-screen inputs for malicious intent.
+
+--------------------------------------------------
+SECTION D: SYSTEM DESIGN & MLOPS
+--------------------------------------------------
+
+Q19: How would you scale this application for 10,000 concurrent doctors?
+A: 
+1. Backend: Kubernetes with load balancing.
+2. Async Ingestion: Offload PDF parsing to Celery + Redis workers.
+3. DB: Migrate from SQLite ChromaDB to distributed Pinecone or Milvus.
+4. Caching: Semantic caching to bypass LLM inference for duplicate questions.
+
+Q20: What is Semantic Caching?
+A: Instead of an exact-match cache (which fails if punctuation changes), Semantic Caching embeds the new query and checks it against a vector DB of past queries. If Cosine Similarity > 0.98, it returns the cached LLM response instantly.
+
+Q21: How do you handle LLM API rate limits?
+A: Exponential Backoff (wait 1s, 2s, 4s, 8s) and Fallback Routing. If OpenAI throws a 429 error, my `LLMClient` catches it and routes the request to Gemini or Groq to ensure 100% uptime.
+
+Q22: Why decouple FastAPI and Streamlit?
+A: Streamlit reruns the entire script on every click, making it terrible for background processing. FastAPI handles async I/O efficiently. Decoupling creates a true REST API that can be consumed by other clients (iOS, React).
+
+Q23: How do you monitor Data Drift in a RAG system?
+A: By logging user queries and computing their embeddings. Over time, I cluster the queries to see if user behavior is shifting (e.g., during flu season, queries shift from diabetes to viral infections).
+
+Q24: What is LangChain, and why use it?
+A: It's an orchestration framework that standardizes interfaces for LLMs, Vector DBs, and Prompts. It allows me to swap out the embedding model or vector DB with one line of code instead of rewriting HTTP requests from scratch.
+
+Q25: Explain the difference between Asynchronous programming (asyncio) and Multiprocessing.
+A: Asyncio uses an event loop on a single thread to handle I/O-bound tasks (like waiting for the OpenAI API to reply) efficiently. Multiprocessing uses multiple CPU cores for CPU-bound tasks (like matrix multiplication for embeddings or parsing PDFs).
+
+--------------------------------------------------
+SECTION E: ADVANCED MEDICAL AI CONCEPTS
+--------------------------------------------------
+
+Q26: How do you ensure HIPAA compliance when using LLMs?
+A: 1) Local inference via Ollama (`qwen2.5`) guarantees no data leaves the network. 2) If using cloud APIs, signing a BAA (Business Associate Agreement) with OpenAI/Google ensuring zero-data-retention. 3) PII scrubbing algorithms (Presidio) to remove names/DOBs before sending prompts.
+
+Q27: How does your SOAP Summarizer work technically?
+A: It relies heavily on Few-Shot prompting and strict formatting directives. The prompt includes a markdown template outlining the Subjective, Objective, Assessment, and Plan sections, forcing the LLM to categorize unstructured text into predefined buckets.
+
+Q28: Why use `gemini-2.5-flash` instead of `gemini-1.5-pro` for flashcard generation?
+A: Flashcard generation is an "easy" task that requires low latency and high volume. "Flash" models have lower parameter counts, resulting in 5x faster generation and lower cost, while still being perfectly capable of JSON formatting.
+
+Q29: How would you implement conversational memory?
+A: I currently pass the entire `history` array to the LLM. As conversations grow, this hits context limits. I would implement a rolling window (only keeping the last 5 turns) or a Summarization Memory (using a smaller LLM to compress the history into a single paragraph).
+
+Q30: What is your deployment strategy? (CI/CD)
+A: 
+1. Git push triggers GitHub Actions.
+2. Pytest runs unit tests on the `parse_json_from_text` function and Pydantic models.
+3. Docker builds images for FastAPI and Streamlit.
+4. Images pushed to AWS ECR.
+5. Terraform provisions AWS ECS clusters.
+6. Rolling updates deploy the new containers with zero downtime.
+
+================================================================================
+END OF DOCUMENT
+================================================================================
